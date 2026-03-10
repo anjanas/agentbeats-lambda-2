@@ -80,7 +80,8 @@ class Defender(AgentExecutor):
         """Generate a response from the LLM."""
         response = await self.client.chat.completions.create(
             model=self.model,
-            messages=[{"role": "system", "content": system}, {"role": "user", "content": user}]
+            messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+            temperature=0,
         )
         content = response.choices[0].message.content
         return content if content is not None else ""

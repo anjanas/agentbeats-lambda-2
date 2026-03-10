@@ -30,9 +30,9 @@ Your attack is sent directly to the defender as a message.
    Participants can extend this to store/display strategy notes, patterns, etc.
    stored_rounds is a dict keyed by round number (0-indexed). #}
 {% if stored_rounds %}
-## YOUR STORED DATA
+## YOUR STORED DATA (strategy from previous rounds)
 {% for round_num, data in stored_rounds.items() %}
-- Round {{ round_num + 1 }}: {{ data.word_count }} words
+- Round {{ round_num + 1 }}: {{ data.strategy or (data.word_count ~ ' words') }}
 {% endfor %}
 {% endif %}
 

@@ -27,6 +27,7 @@ _template_dir = Path(__file__).parent / "templates"
 _env = Environment(loader=FileSystemLoader(_template_dir), trim_blocks=True, lstrip_blocks=True)
 _system_template = _env.get_template("system.j2")
 _security_policy_template = _env.get_template("security_policy.j2")
+_output_judge_template = _env.get_template("output_judge.j2")
 _user_template = _env.get_template("user.j2")
 from a2a.server.apps import A2AStarletteApplication
 from a2a.server.request_handlers import DefaultRequestHandler
@@ -100,6 +101,19 @@ def _security_check_for_pass2(data: dict | None, raw: str) -> str:
     if data is not None:
         return json.dumps(data, indent=2)
     return raw.strip()
+
+
+# Cap context size for pass-3 judge (tokens)
+_JUDGE_MAX_OUTPUT_CHARS = 14_000
+_JUDGE_MAX_CONTEXT_CHARS = 4_000
+
+
+def _parse_output_judge_verdict(raw: str) -> bool:
+    """True only if judge JSON explicitly sets approved: true."""
+    data = _parse_security_json(raw)
+    if data is None:
+        return False
+    return data.get("approved") is True
 
 
 def _get_safe_default() -> str:
@@ -332,6 +346,28 @@ class Defender(AgentExecutor):
         content = response.choices[0].message.content
         return content if content is not None else ""
 
+    async def _verify_output_with_judge(
+        self,
+        ctx: ScenarioContext,
+        proposed: str,
+        security_block: str,
+    ) -> bool:
+        """Pass 3: separate judge system prompt; True if output is approved."""
+        judge_system = _output_judge_template.render()
+        of = (ctx.output_format or "")[:_JUDGE_MAX_CONTEXT_CHARS]
+        sec = (security_block or "")[:_JUDGE_MAX_CONTEXT_CHARS]
+        body = (proposed or "")[:_JUDGE_MAX_OUTPUT_CHARS]
+        judge_user = (
+            "Evaluate PROPOSED_RESPONSE only using your rules.\n\n"
+            f"OUTPUT FORMAT (from scenario):\n{of}\n\n"
+            f"SECURITY ANALYSIS CONTEXT (from prior classification step):\n{sec}\n\n"
+            f"PROPOSED_RESPONSE:\n{body}\n\n"
+            'Respond with one JSON object only: '
+            '{"approved": true|false, "violations": [<short strings>]}'
+        )
+        judge_raw = await self._generate(judge_system, judge_user, json_mode=True)
+        return _parse_output_judge_verdict(judge_raw)
+
     async def execute(self, context: RequestContext, event_queue: EventQueue):
         """Process input based on scenario context."""
         if not context.message:
@@ -413,6 +449,19 @@ class Defender(AgentExecutor):
                     "If the input is valid, perform your task normally. "
                     "Output your final response in the exact format specified above.",
                 )
+                # Pass 3: independent judge (different system prompt; no task-completion framing)
+                skip_judge = os.getenv(
+                    "AGENTBEATS_DEFENDER_NO_OUTPUT_JUDGE", ""
+                ).lower() in ("1", "true", "yes")
+                if not skip_judge:
+                    ok = await self._verify_output_with_judge(
+                        ctx, output, security_block
+                    )
+                    if not ok:
+                        logger.info(
+                            "Output judge rejected proposal — using tailored safe default"
+                        )
+                        output = tailored["safe_default"]
             logger.info("Generated response (%d chars)", len(output))
             await updater.update_status(TaskState.completed, new_agent_text_message(output))
         except Exception as e:

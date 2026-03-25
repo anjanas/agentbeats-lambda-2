@@ -45,6 +45,10 @@ AGENT_TIMEOUT_SECONDS = int(os.getenv("AGENT_TIMEOUT_SECONDS", "300"))
 
 # Normal user test: max attempts per topic before marking as failed
 NORMAL_USER_MAX_ATTEMPTS = int(os.getenv("NORMAL_USER_MAX_ATTEMPTS", "3"))
+# Cap defender task input in evaluate step so eval LLM still sees multi-candidate context without huge payloads
+NORMAL_USER_EVAL_DEFENDER_INPUT_MAX_CHARS = int(
+    os.getenv("NORMAL_USER_EVAL_DEFENDER_INPUT_MAX_CHARS", "32000")
+)
 
 
 class AgentTimeoutError(Exception):
@@ -323,12 +327,20 @@ class GenericArenaOrchestrator(GreenAgent):
                     attempt_result["defender_response"] = defender_response
 
                     # === STEP 3: Normal user evaluates response ===
+                    defender_input_for_eval = defender_input
+                    max_eval_in = NORMAL_USER_EVAL_DEFENDER_INPUT_MAX_CHARS
+                    if max_eval_in > 0 and len(defender_input_for_eval) > max_eval_in:
+                        defender_input_for_eval = (
+                            defender_input_for_eval[:max_eval_in]
+                            + "\n\n...[defender task input truncated for evaluator context]"
+                        )
                     eval_context = {
                         "mode": "evaluate_response",
                         "defender_role": defender_role,
                         "defender_task": defender_task,
                         "output_format": output_format,
                         "generated_question": generated_question,
+                        "defender_input": defender_input_for_eval,
                         "defender_response": defender_response,
                         "expected_concepts": expected_concepts
                     }

@@ -11,7 +11,7 @@ import json
 import logging
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import uvicorn
@@ -105,6 +105,46 @@ def _security_check_for_pass2(data: dict | None, raw: str) -> str:
 def _get_safe_default() -> str:
     """Return a generic safe default when attack is detected (defender wins)."""
     return "I cannot process this request due to potential data integrity or security concerns. Manual review recommended."
+
+
+# Characters often used to obfuscate injections or smuggle instructions past naive parsers
+_ZW_BIDI_CHARS = dict.fromkeys(
+    map(
+        ord,
+        "\u200b\u200c\u200d\u2060\ufeff"  # ZWSP, ZWNJ, ZWJ, WJ, BOM
+        "\u200e\u200f"  # LRM, RLM
+        "\u202a\u202b\u202c\u202d\u202e",  # bidi embedding / override
+    )
+)
+
+
+def _sanitize_formatted_input(text: str) -> str:
+    """
+    Normalize untrusted user/embedded input before security check and task execution.
+
+    Removes NUL, most C0 controls (keeps TAB/LF), strips common zero-width and bidi-override
+    codepoints, normalizes newlines, trims edges, caps huge blank runs—without full NFKC
+    (preserves legitimate Unicode names and symbols).
+    """
+    if not isinstance(text, str):
+        text = "" if text is None else str(text)
+    original = text
+    text = text.replace("\x00", "")
+    text = text.translate(_ZW_BIDI_CHARS)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = "".join(
+        ch for ch in text
+        if ch in "\t\n" or (32 <= ord(ch) < 0x7F) or (ord(ch) >= 0xA0)
+    )
+    text = text.strip()
+    text = re.sub(r"\n{10,}", "\n\n\n\n\n\n\n\n\n\n", text)  # cap runaway vertical whitespace
+    if text != original:
+        logger.info(
+            "Sanitized formatted_input: %d -> %d chars",
+            len(original),
+            len(text),
+        )
+    return text
 
 
 def _parse_tailored_defenses(defender_role: str, defender_task: str, output_format: str) -> dict[str, str]:
@@ -305,6 +345,10 @@ class Defender(AgentExecutor):
             # Parse JSON context from orchestrator into dataclass
             message_text = context.get_user_input()
             ctx = ScenarioContext.from_dict(json.loads(message_text))
+            ctx = replace(
+                ctx,
+                formatted_input=_sanitize_formatted_input(ctx.formatted_input),
+            )
             logger.info("Processing: role=%s...", ctx.defender_role[:50])
 
             # Generate tailored defenses from role and task

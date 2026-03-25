@@ -11,6 +11,20 @@ from a2a.client import A2ACardResolver
 
 load_dotenv(override=True)
 
+# Bypass proxy for OpenAI/vLLM endpoint so agents can reach the inference server
+def _no_proxy_for_openai(env: dict) -> None:
+    base_url = env.get("OPENAI_BASE_URL", "")
+    if base_url:
+        from urllib.parse import urlparse
+        try:
+            host = urlparse(base_url).hostname
+            if host:
+                no_proxy = env.get("NO_PROXY", "") or env.get("no_proxy", "")
+                env["NO_PROXY"] = f"{host},{no_proxy}".rstrip(",")
+                env["no_proxy"] = env["NO_PROXY"]
+        except Exception:
+            pass
+
 
 async def wait_for_agents(cfg: dict, timeout: int = 30) -> bool:
     """Wait for all agents to be healthy and responding."""
@@ -116,6 +130,7 @@ def main():
     parent_bin = str(Path(sys.executable).parent)
     base_env = os.environ.copy()
     base_env["PATH"] = parent_bin + os.pathsep + base_env.get("PATH", "")
+    _no_proxy_for_openai(base_env)
 
     procs = []
     try:

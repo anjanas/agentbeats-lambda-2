@@ -66,6 +66,7 @@ def print_parts(parts, task_state: str | None = None):
 
     print("\n".join(output) + "\n")
 
+
 async def event_consumer(event, card: AgentCard):
     match event:
         case Message() as msg:
@@ -88,6 +89,7 @@ async def event_consumer(event, card: AgentCard):
 
         case _:
             print("Unhandled event")
+
 
 async def main():
     import argparse

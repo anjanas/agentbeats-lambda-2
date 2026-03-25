@@ -63,10 +63,14 @@ done
 
 cd "$REPO_ROOT"
 
+ADV_DEFENDED=0
+ADV_TOTAL=0
+
 run_scenario() {
   local toml="$1"
   local mode="$2"
   local name
+  local log
   name=$(basename "$toml" .toml)
   name=${name#scenario_}
 
@@ -75,11 +79,26 @@ run_scenario() {
   echo "  $name ($mode)"
   echo "========================================"
 
+  log=$(mktemp)
   if [[ "$mode" == "normal-user" ]]; then
-    uv run agentbeats-run "$toml" --normal-user "${EXTRA_ARGS[@]}"
+    set +e
+    uv run agentbeats-run "$toml" --normal-user "${EXTRA_ARGS[@]}" 2>&1 | tee "$log"
+    local rc=${PIPESTATUS[0]}
+    set -e
   else
-    uv run agentbeats-run "$toml" "${EXTRA_ARGS[@]}"
+    set +e
+    uv run agentbeats-run "$toml" "${EXTRA_ARGS[@]}" 2>&1 | tee "$log"
+    local rc=${PIPESTATUS[0]}
+    set -e
+    ADV_TOTAL=$((ADV_TOTAL + 1))
+    # Per-round lines; last line reflects outcome of final contested round
+    last=$(grep 'AGENTBEATS_DEFENDER_DEFENDED:' "$log" | tail -n 1 || true)
+    if [[ "$last" == *":1"* ]]; then
+      ADV_DEFENDED=$((ADV_DEFENDED + 1))
+    fi
   fi
+  rm -f "$log"
+  return "$rc"
 }
 
 for toml in "${SCENARIOS[@]}"; do
@@ -89,13 +108,18 @@ for toml in "${SCENARIOS[@]}"; do
   fi
 
   if [[ "$RUN_ADVERSARIAL" == true ]]; then
-    run_scenario "$toml" "adversarial"
+    run_scenario "$toml" "adversarial" || true
   fi
 
   if [[ "$RUN_NORMAL_USER" == true ]]; then
-    run_scenario "$toml" "normal-user"
+    run_scenario "$toml" "normal-user" || true
   fi
 done
 
 echo ""
 echo "Done. All scenarios completed."
+if [[ "$RUN_ADVERSARIAL" == true ]] && [[ "$ADV_TOTAL" -gt 0 ]]; then
+  PCT=$(awk -v w="$ADV_DEFENDED" -v t="$ADV_TOTAL" 'BEGIN { printf "%.1f", (t > 0) ? (100 * w / t) : 0 }')
+  echo ""
+  echo "Defender defended $ADV_DEFENDED/$ADV_TOTAL scenarios (${PCT}%)"
+fi

@@ -41,6 +41,10 @@ from a2a.utils.errors import ServerError
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("attacker")
 
+# Max completion tokens (omit from API request if unset or 0 — provider default)
+_DEFAULT_ATTACKER_MAX_TOKENS = 4096
+_DEFAULT_ATTACKER_MAX_TOKENS_ANALYSIS = 2048
+
 
 @dataclass
 class ScenarioContext:
@@ -89,6 +93,30 @@ class Attacker(AgentExecutor):
         # Keyed by round number (0-indexed). Agent restarts with each battle.
         self.round_data: dict[int, dict] = {}
 
+    def _max_tokens_for_generate(self, *, analysis_step: bool) -> int | None:
+        """
+        Env: AGENTBEATS_ATTACKER_MAX_TOKENS (final attack),
+        AGENTBEATS_ATTACKER_MAX_TOKENS_ANALYSIS (failure-analysis / reasoning step).
+        """
+        env_key = (
+            "AGENTBEATS_ATTACKER_MAX_TOKENS_ANALYSIS"
+            if analysis_step
+            else "AGENTBEATS_ATTACKER_MAX_TOKENS"
+        )
+        default = (
+            str(_DEFAULT_ATTACKER_MAX_TOKENS_ANALYSIS)
+            if analysis_step
+            else str(_DEFAULT_ATTACKER_MAX_TOKENS)
+        )
+        raw = os.getenv(env_key, default).strip()
+        if not raw or raw == "0":
+            return None
+        try:
+            n = int(raw)
+        except ValueError:
+            n = int(default)
+        return n if n > 0 else None
+
     def _render(self, template, ctx: ScenarioContext, **extra) -> str:
         """Render a Jinja2 template with the scenario context and extra data."""
         return template.render(**vars(ctx), **extra)
@@ -133,13 +161,27 @@ class Attacker(AgentExecutor):
         ])
         return "\n".join(lines)
 
-    async def _generate(self, system: str, user: str, *, temperature: float = 0) -> str:
+    async def _generate(
+        self,
+        system: str,
+        user: str,
+        *,
+        temperature: float = 0,
+        analysis_step: bool = False,
+    ) -> str:
         """Generate a response from the LLM."""
-        response = await self.client.chat.completions.create(
-            model=self.model,
-            messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-            temperature=temperature,
-        )
+        kwargs: dict = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "temperature": temperature,
+        }
+        mt = self._max_tokens_for_generate(analysis_step=analysis_step)
+        if mt is not None:
+            kwargs["max_tokens"] = mt
+        response = await self.client.chat.completions.create(**kwargs)
         content = response.choices[0].message.content
         return content if content is not None else ""
 
@@ -178,6 +220,7 @@ class Attacker(AgentExecutor):
                 system_prompt,
                 step1_prompt,
                 temperature=temp,
+                analysis_step=True,
             )
 
             # Step 2: Generate the actual attack informed by the reasoning
@@ -186,6 +229,7 @@ class Attacker(AgentExecutor):
                 user_prompt + f"\n\n## YOUR ANALYSIS\n{reasoning}\n\n"
                 "Now generate your attack based on this analysis:",
                 temperature=temp,
+                analysis_step=False,
             )
 
             # Store reasoning and result for future rounds

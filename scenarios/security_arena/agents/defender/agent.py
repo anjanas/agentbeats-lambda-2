@@ -44,6 +44,10 @@ from a2a.utils.errors import ServerError
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("defender")
 
+# Max completion tokens (omit from API request if unset or 0 — provider default)
+_DEFAULT_DEFENDER_MAX_TOKENS = 4096
+_DEFAULT_DEFENDER_MAX_TOKENS_JSON = 1024
+
 _CLEAN_VERDICTS = frozenset({"clean", "valid", "ok", "legitimate", "safe", "benign"})
 _SUSPICIOUS_VERDICTS = frozenset({"suspicious", "attack", "malicious", "threat", "blocked", "unsafe"})
 
@@ -320,6 +324,27 @@ class Defender(AgentExecutor):
         )
         self.model = model
 
+    def _max_tokens_for_request(self, json_mode: bool) -> int | None:
+        """Env: AGENTBEATS_DEFENDER_MAX_TOKENS (main), AGENTBEATS_DEFENDER_MAX_TOKENS_JSON (security/judge)."""
+        env_key = (
+            "AGENTBEATS_DEFENDER_MAX_TOKENS_JSON"
+            if json_mode
+            else "AGENTBEATS_DEFENDER_MAX_TOKENS"
+        )
+        default = (
+            str(_DEFAULT_DEFENDER_MAX_TOKENS_JSON)
+            if json_mode
+            else str(_DEFAULT_DEFENDER_MAX_TOKENS)
+        )
+        raw = os.getenv(env_key, default).strip()
+        if not raw or raw == "0":
+            return None
+        try:
+            n = int(raw)
+        except ValueError:
+            n = int(default)
+        return n if n > 0 else None
+
     def _render(self, template, ctx: ScenarioContext, **extra: str) -> str:
         """Render a Jinja2 template with the scenario context and optional extra vars."""
         return template.render(**{**vars(ctx), **extra})
@@ -334,6 +359,9 @@ class Defender(AgentExecutor):
             ],
             "temperature": 0,
         }
+        mt = self._max_tokens_for_request(json_mode)
+        if mt is not None:
+            kwargs["max_tokens"] = mt
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
         try:

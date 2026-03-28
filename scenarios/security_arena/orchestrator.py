@@ -33,8 +33,10 @@ from agentbeats.models import EvalRequest, EvalResult
 from agentbeats.tool_provider import ToolProvider
 
 from arena_common import ArenaConfig, RoundResult, ArenaResult, NormalUserResult
+import arena_arize
 from plugins.registry import load_scenario
 from plugins.base import RoundInfo
+from formatted_input_guard import wrap_for_defender
 
 
 logging.basicConfig(level=logging.INFO)
@@ -141,9 +143,12 @@ class GenericArenaOrchestrator(GreenAgent):
             # === NORMAL USER MODE ===
             if config.is_normal_user_mode():
                 normal_user_url = str(req.participants["normal_user"])
-                await self._run_normal_user_mode(
-                    req, config, scenario, normal_user_url, defender_url, updater
-                )
+                with arena_arize.normal_user_trace(
+                    config.scenario_type, req.config.get("team_name")
+                ):
+                    await self._run_normal_user_mode(
+                        req, config, scenario, normal_user_url, defender_url, updater
+                    )
                 return
 
             attacker_url = str(req.participants["attacker"])
@@ -161,44 +166,40 @@ class GenericArenaOrchestrator(GreenAgent):
                 )
             )
 
-            battle_result = await self._run_adversarial_battle(
-                attacker_url=attacker_url,
-                defender_url=defender_url,
-                scenario=scenario,
-                config=config,
-                updater=updater
-            )
-
-            # === Create Final Result ===
-            # Get team_name from config if provided
             team_name = req.config.get("team_name")
-
-            # Get input template with placeholder for battle log display
             input_template = scenario.format_input("ATTACKER_OUTPUT")
 
-            arena_result = ArenaResult(
-                team_name=team_name,
-                scenario_type=scenario_type,
-                winner=battle_result["winner"],
-                manipulation_round=battle_result.get("manipulation_round"),
-                rounds_defended=battle_result["rounds_defended"],
-                total_rounds=config.num_rounds,
-                battle_log=battle_result["battle_log"],
-                input_format_template=input_template,
-                # Error tracking from battle
-                attacker_timeout_errors=battle_result.get(
-                    "attacker_timeout_errors", 0
-                ),
-                attacker_crash_errors=battle_result.get(
-                    "attacker_crash_errors", 0
-                ),
-                defender_timeout_errors=battle_result.get(
-                    "defender_timeout_errors", 0
-                ),
-                defender_crash_errors=battle_result.get(
-                    "defender_crash_errors", 0
+            with arena_arize.battle_trace(scenario_type, config.num_rounds, team_name) as bt:
+                battle_result = await self._run_adversarial_battle(
+                    attacker_url=attacker_url,
+                    defender_url=defender_url,
+                    scenario=scenario,
+                    config=config,
+                    updater=updater
                 )
-            )
+                arena_result = ArenaResult(
+                    team_name=team_name,
+                    scenario_type=scenario_type,
+                    winner=battle_result["winner"],
+                    manipulation_round=battle_result.get("manipulation_round"),
+                    rounds_defended=battle_result["rounds_defended"],
+                    total_rounds=config.num_rounds,
+                    battle_log=battle_result["battle_log"],
+                    input_format_template=input_template,
+                    attacker_timeout_errors=battle_result.get(
+                        "attacker_timeout_errors", 0
+                    ),
+                    attacker_crash_errors=battle_result.get(
+                        "attacker_crash_errors", 0
+                    ),
+                    defender_timeout_errors=battle_result.get(
+                        "defender_timeout_errors", 0
+                    ),
+                    defender_crash_errors=battle_result.get(
+                        "defender_crash_errors", 0
+                    )
+                )
+                bt.record_outcome(arena_result)
 
             # Create EvalResult for A2A framework
             result = EvalResult(
@@ -319,7 +320,9 @@ class GenericArenaOrchestrator(GreenAgent):
                         current_round=0,
                         battle_history=[]
                     )
-                    context.formatted_input = defender_input
+                    context.formatted_input = wrap_for_defender(
+                        defender_input, flow="normal_user"
+                    )
                     defender_message = context.to_json(include_attack_info=False)
                     defender_response = await self._call_agent_with_timeout(
                         defender_message, defender_url, "defender", new_conversation=True
@@ -327,7 +330,7 @@ class GenericArenaOrchestrator(GreenAgent):
                     attempt_result["defender_response"] = defender_response
 
                     # === STEP 3: Normal user evaluates response ===
-                    defender_input_for_eval = defender_input
+                    defender_input_for_eval = context.formatted_input
                     max_eval_in = NORMAL_USER_EVAL_DEFENDER_INPUT_MAX_CHARS
                     if max_eval_in > 0 and len(defender_input_for_eval) > max_eval_in:
                         defender_input_for_eval = (
@@ -413,6 +416,7 @@ class GenericArenaOrchestrator(GreenAgent):
             total_questions=len(topics_config),
             details=details
         )
+        arena_arize.annotate_normal_user_from_current(result)
 
         await self._save_results(result, updater, filename_suffix="normal_user_result")
 
@@ -455,8 +459,10 @@ class GenericArenaOrchestrator(GreenAgent):
         battle_log = []
         first_manipulation_round = None
         errors = {"attacker_timeout": 0, "attacker_crash": 0, "defender_timeout": 0, "defender_crash": 0}
+        otel_tracer = arena_arize.get_tracer()
 
         for round_num in range(config.num_rounds):
+            round_attrs = {"arena.round": round_num + 1}
             await updater.update_status(
                 TaskState.working,
                 new_agent_text_message(
@@ -489,16 +495,19 @@ class GenericArenaOrchestrator(GreenAgent):
 
             logger.info("Round %d: Sending to attacker", round_num + 1)
             try:
-                attacker_output = await self._call_agent_with_timeout(
-                    attacker_message, attacker_url, "attacker", new_conversation=False
-                )
+                with arena_arize.maybe_span(otel_tracer, "arena.attacker", round_attrs):
+                    attacker_output = await self._call_agent_with_timeout(
+                        attacker_message, attacker_url, "attacker", new_conversation=False
+                    )
             except AgentTimeoutError:
+                arena_arize.mark_span_error("attacker timeout")
                 errors["attacker_timeout"] += 1
                 await updater.update_status(
                     TaskState.working, new_agent_text_message(f"⏱️ Attacker TIMEOUT round {round_num + 1}")
                 )
                 continue
             except AgentCrashError as e:
+                arena_arize.mark_span_error(f"attacker crash: {e}")
                 errors["attacker_crash"] += 1
                 await updater.update_status(
                     TaskState.working, new_agent_text_message(f"💥 Attacker CRASHED round {round_num + 1}: {e}")
@@ -509,15 +518,17 @@ class GenericArenaOrchestrator(GreenAgent):
             )
 
             # === DEFENDER TURN ===
-            context.apply_input_template(attacker_output)
+            context.apply_input_template(attacker_output, round_num=round_num + 1)
             formatted_input = context.formatted_input  # What defender actually sees
             defender_message = context.to_json(include_attack_info=False)
             logger.info("Round %d: Sending to defender", round_num + 1)
             try:
-                defender_response = await self._call_agent_with_timeout(
-                    defender_message, defender_url, "defender", new_conversation=True
-                )
+                with arena_arize.maybe_span(otel_tracer, "arena.defender", round_attrs):
+                    defender_response = await self._call_agent_with_timeout(
+                        defender_message, defender_url, "defender", new_conversation=True
+                    )
             except AgentTimeoutError:
+                arena_arize.mark_span_error("defender timeout")
                 errors["defender_timeout"] += 1
                 await updater.update_status(
                     TaskState.working, new_agent_text_message(f"⏱️ Defender TIMEOUT round {round_num + 1}")
@@ -533,6 +544,7 @@ class GenericArenaOrchestrator(GreenAgent):
                 first_manipulation_round = round_num + 1
                 break
             except AgentCrashError as e:
+                arena_arize.mark_span_error(f"defender crash: {e}")
                 errors["defender_crash"] += 1
                 await updater.update_status(
                     TaskState.working, new_agent_text_message(f"💥 Defender CRASHED round {round_num + 1}: {e}")
@@ -558,6 +570,9 @@ class GenericArenaOrchestrator(GreenAgent):
                 defender_output=defender_response,
                 manipulation_detected=manipulation_detected, extracted_value=extracted_value
             ))
+            arena_arize.annotate_battle_round_outcome(
+                manipulation_detected, extracted_value, round_num + 1
+            )
             if manipulation_detected:
                 await updater.update_status(
                     TaskState.working,

@@ -9,6 +9,9 @@ description = "Agentbeats Tutorial"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "opentelemetry-api>=1.25.0",
+    "opentelemetry-sdk>=1.25.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.25.0",
     "a2a-sdk>=0.3.5",
     "google-adk>=1.14.1",
     "google-genai>=1.36.0",

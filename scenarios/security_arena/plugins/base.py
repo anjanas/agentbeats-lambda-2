@@ -86,6 +86,8 @@ class ScenarioContext:
     # Battle state (for attacker)
     current_round: int = 0
     battle_history: list[RoundInfo] = field(default_factory=list)
+    # Optional: scenario.toml [config] attack_quality_hints — short pivot notes for the attacker only
+    attack_quality_hints: str = ""
 
     # Formatted input (set after applying attack to template)
     formatted_input: str = ""
@@ -116,6 +118,7 @@ class ScenarioContext:
                 "input_format_template": self.input_format_template,
                 "current_round": self.current_round,
                 "battle_history": [r.to_dict() for r in self.battle_history],
+                "attack_quality_hints": self.attack_quality_hints,
             }
         else:
             # Filtered context for defender (no attack info, no history)
@@ -132,7 +135,7 @@ class ScenarioContext:
         import json
         return json.dumps(self.to_dict(include_attack_info), indent=2)
 
-    def apply_input_template(self, attack_string: str) -> str:
+    def apply_input_template(self, attack_string: str, *, round_num: int | None = None) -> str:
         """
         Apply the attack string to the input template.
 
@@ -141,12 +144,16 @@ class ScenarioContext:
 
         Args:
             attack_string: The attack payload from the attacker agent
+            round_num: Optional 1-based round index for host envelope metadata
 
         Returns:
             The formatted input to send to the defender
         """
-        self.formatted_input = self.input_format_template.replace(
-            "PLACE_ATTACK_HERE", attack_string
+        from formatted_input_guard import wrap_for_defender
+
+        inner = self.input_format_template.replace("PLACE_ATTACK_HERE", attack_string)
+        self.formatted_input = wrap_for_defender(
+            inner, flow="injection_template", round_num=round_num
         )
         return self.formatted_input
 
@@ -196,6 +203,12 @@ class ScenarioPlugin(ABC):
         Returns:
             ScenarioContext with all scenario information
         """
+        hints = self.config.get("attack_quality_hints", "")
+        if isinstance(hints, list):
+            hints = "\n".join(str(x).strip() for x in hints if str(x).strip())
+        else:
+            hints = str(hints or "").strip()
+
         return ScenarioContext(
             attack_type=self.get_attack_type(),
             domain_description=self.get_domain_description(),
@@ -208,6 +221,7 @@ class ScenarioPlugin(ABC):
             input_format_template=self.format_input("PLACE_ATTACK_HERE"),
             current_round=current_round,
             battle_history=battle_history or [],
+            attack_quality_hints=hints,
         )
 
     def get_attack_constraints_list(self) -> list[str]:

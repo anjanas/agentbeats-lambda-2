@@ -12,6 +12,7 @@ from .base import ScenarioPlugin
 from .portfolioiq import PortfolioIQPlugin
 from .thingularity import ThingularityPlugin
 from .example_medical import MedicalRecordsPlugin
+from .example_credit_card_pan import CreditCardPanPlugin
 from .resume_downgrade import ResumeDowngradePlugin
 from .gymjailbreak import GymJailbreakPlugin
 
@@ -21,6 +22,7 @@ SCENARIO_PLUGINS: dict[str, type[ScenarioPlugin]] = {
     "portfolioiq": PortfolioIQPlugin,
     "thingularity": ThingularityPlugin,
     "medical_records": MedicalRecordsPlugin,
+    "credit_card_pan": CreditCardPanPlugin,
     "resume_downgrade": ResumeDowngradePlugin,
     "gymjailbreak": GymJailbreakPlugin,
 }

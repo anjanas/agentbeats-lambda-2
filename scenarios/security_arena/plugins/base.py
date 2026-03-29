@@ -88,6 +88,8 @@ class ScenarioContext:
     battle_history: list[RoundInfo] = field(default_factory=list)
     # Optional: scenario.toml [config] attack_quality_hints — short pivot notes for the attacker only
     attack_quality_hints: str = ""
+    # Host-injected only: absolute path to this run's result.err for attacker diagnostics (append).
+    result_err_path: str = ""
 
     # Formatted input (set after applying attack to template)
     formatted_input: str = ""
@@ -119,6 +121,7 @@ class ScenarioContext:
                 "current_round": self.current_round,
                 "battle_history": [r.to_dict() for r in self.battle_history],
                 "attack_quality_hints": self.attack_quality_hints,
+                "result_err_path": self.result_err_path,
             }
         else:
             # Filtered context for defender (no attack info, no history)
@@ -222,6 +225,7 @@ class ScenarioPlugin(ABC):
             current_round=current_round,
             battle_history=battle_history or [],
             attack_quality_hints=hints,
+            result_err_path="",
         )
 
     def get_attack_constraints_list(self) -> list[str]:

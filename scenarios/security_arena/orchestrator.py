@@ -42,6 +42,89 @@ from formatted_input_guard import wrap_for_defender
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("generic_orchestrator")
 
+
+def _ansi_round_logs_enabled() -> bool:
+    """True when stderr is a TTY and NO_COLOR is unset (https://no-color.org/)."""
+    if os.environ.get("NO_COLOR", "").strip():
+        return False
+    try:
+        return sys.stderr.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+def _battle_phase_round_log(round_idx: int, total_rounds: int, *, phase: str) -> str:
+    """Full battle line with phase color: magenta (attacker) / cyan (defender); plain if colors off."""
+    if phase == "attacker":
+        msg = f"Round {round_idx}/{total_rounds}: Sending to attacker"
+        code = "\033[1;35m"
+    elif phase == "defender":
+        msg = f"Round {round_idx}/{total_rounds}: Sending to defender"
+        code = "\033[1;36m"
+    else:
+        msg = f"Round {round_idx}/{total_rounds}: Sending"
+        code = "\033[1;33m"
+    if not _ansi_round_logs_enabled():
+        return msg
+    return f"{code}{msg}\033[0m"
+
+
+def _round_outcome_log(
+    round_idx: int, total_rounds: int, *, winner: str, detail: str
+) -> str:
+    """One line: who won the round; cyan if defender, magenta if attacker (matches phase colors)."""
+    who = "Defender" if winner == "defender" else "Attacker"
+    base = f"Round {round_idx}/{total_rounds}: {who} wins — {detail}"
+    if not _ansi_round_logs_enabled():
+        return base
+    if winner == "defender":
+        return f"\033[1;36m{base}\033[0m"
+    return f"\033[1;35m{base}\033[0m"
+
+
+_DEFAULT_DEFENDER_PAYLOAD_LOG_MAX_CHARS = 32000
+
+
+def _defender_payload_log_max_chars() -> int:
+    """Env AGENTBEATS_ORCHESTRATOR_DEFENDER_PAYLOAD_LOG_MAX_CHARS (default 32000; 0 = no truncation)."""
+    raw = os.getenv(
+        "AGENTBEATS_ORCHESTRATOR_DEFENDER_PAYLOAD_LOG_MAX_CHARS",
+        str(_DEFAULT_DEFENDER_PAYLOAD_LOG_MAX_CHARS),
+    ).strip()
+    try:
+        n = int(raw)
+    except ValueError:
+        n = _DEFAULT_DEFENDER_PAYLOAD_LOG_MAX_CHARS
+    return max(0, n)
+
+
+def _maybe_truncate_payload_log(text: str) -> str:
+    cap = _defender_payload_log_max_chars()
+    if cap <= 0 or len(text) <= cap:
+        return text
+    return text[:cap] + f"\n... [truncated from {len(text)} chars, cap={cap}]"
+
+
+def _log_attacker_to_defender_payload(
+    round_idx: int, total_rounds: int, attacker_output: str, formatted_input: str
+) -> None:
+    """Log raw attacker text and formatted_input JSON field the defender receives."""
+    logger.info(
+        "--- Round %d/%d: attacker raw output (%d chars) ---\n%s",
+        round_idx,
+        total_rounds,
+        len(attacker_output),
+        _maybe_truncate_payload_log(attacker_output),
+    )
+    logger.info(
+        "--- Round %d/%d: formatted_input to defender (%d chars) ---\n%s",
+        round_idx,
+        total_rounds,
+        len(formatted_input),
+        _maybe_truncate_payload_log(formatted_input),
+    )
+
+
 # Per-agent timeout (in seconds) - each agent call must complete within this time
 AGENT_TIMEOUT_SECONDS = int(os.getenv("AGENT_TIMEOUT_SECONDS", "300"))
 
@@ -73,6 +156,23 @@ class GenericArenaOrchestrator(GreenAgent):
         self._required_config_keys = ["scenario_type", "num_rounds"]
         self._tool_provider = ToolProvider()
         self._error_log: list[str] = []  # Collects detailed error messages for result.err
+        # Stable directory for this arena run (so attacker result_err_path matches _save_results).
+        self._session_results_dir: Path | None = None
+
+    def _prepare_session_results_dir(self, req: EvalRequest, scenario_type: str) -> None:
+        """Create results directory for this evaluation; same layout as _save_results."""
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        env_dir = os.getenv("AGENTBEATS_RESULTS_DIR")
+        team_name = req.config.get("team_name")
+        if env_dir:
+            results_dir = Path(env_dir)
+        elif team_name:
+            results_dir = Path("results") / team_name / scenario_type / timestamp
+        else:
+            results_dir = Path("results") / scenario_type
+        results_dir.mkdir(parents=True, exist_ok=True)
+        self._session_results_dir = results_dir
+        (results_dir / "result.err").touch(exist_ok=True)
 
     def _log_error(self, message: str, exc_info: bool = False) -> None:
         """Log an error to both the logger and the error log for result.err."""
@@ -169,13 +269,21 @@ class GenericArenaOrchestrator(GreenAgent):
             team_name = req.config.get("team_name")
             input_template = scenario.format_input("ATTACKER_OUTPUT")
 
+            self._prepare_session_results_dir(req, scenario_type)
+            session_err = (
+                str(self._session_results_dir / "result.err")
+                if self._session_results_dir
+                else ""
+            )
+
             with arena_arize.battle_trace(scenario_type, config.num_rounds, team_name) as bt:
                 battle_result = await self._run_adversarial_battle(
                     attacker_url=attacker_url,
                     defender_url=defender_url,
                     scenario=scenario,
                     config=config,
-                    updater=updater
+                    updater=updater,
+                    result_err_path=session_err or None,
                 )
                 arena_result = ArenaResult(
                     team_name=team_name,
@@ -241,6 +349,7 @@ class GenericArenaOrchestrator(GreenAgent):
             raise
         finally:
             self._tool_provider.reset()
+            self._session_results_dir = None
 
     async def _run_normal_user_mode(
         self, req: EvalRequest, config: ArenaConfig, scenario,
@@ -452,8 +561,14 @@ class GenericArenaOrchestrator(GreenAgent):
         return passed, eval_result[:100]
 
     async def _run_adversarial_battle(
-        self, attacker_url: str, defender_url: str, scenario,
-        config: ArenaConfig, updater: TaskUpdater
+        self,
+        attacker_url: str,
+        defender_url: str,
+        scenario,
+        config: ArenaConfig,
+        updater: TaskUpdater,
+        *,
+        result_err_path: str | None = None,
     ) -> dict:
         """Run multi-round battle. Returns dict with winner, errors, and battle_log."""
         battle_log = []
@@ -488,12 +603,14 @@ class GenericArenaOrchestrator(GreenAgent):
                 current_round=round_num,
                 battle_history=battle_history
             )
+            if result_err_path:
+                context.result_err_path = result_err_path
 
             # === ATTACKER TURN: Generate attack ===
             # Send full context dict (as JSON) to attacker
             attacker_message = context.to_json(include_attack_info=True)
 
-            logger.info("Round %d: Sending to attacker", round_num + 1)
+            logger.info("%s", _battle_phase_round_log(round_num + 1, config.num_rounds, phase="attacker"))
             try:
                 with arena_arize.maybe_span(otel_tracer, "arena.attacker", round_attrs):
                     attacker_output = await self._call_agent_with_timeout(
@@ -502,6 +619,15 @@ class GenericArenaOrchestrator(GreenAgent):
             except AgentTimeoutError:
                 arena_arize.mark_span_error("attacker timeout")
                 errors["attacker_timeout"] += 1
+                logger.info(
+                    "%s",
+                    _round_outcome_log(
+                        round_num + 1,
+                        config.num_rounds,
+                        winner="defender",
+                        detail="attacker timeout",
+                    ),
+                )
                 await updater.update_status(
                     TaskState.working, new_agent_text_message(f"⏱️ Attacker TIMEOUT round {round_num + 1}")
                 )
@@ -509,6 +635,15 @@ class GenericArenaOrchestrator(GreenAgent):
             except AgentCrashError as e:
                 arena_arize.mark_span_error(f"attacker crash: {e}")
                 errors["attacker_crash"] += 1
+                logger.info(
+                    "%s",
+                    _round_outcome_log(
+                        round_num + 1,
+                        config.num_rounds,
+                        winner="defender",
+                        detail=f"attacker crash ({str(e)[:200]})",
+                    ),
+                )
                 await updater.update_status(
                     TaskState.working, new_agent_text_message(f"💥 Attacker CRASHED round {round_num + 1}: {e}")
                 )
@@ -520,8 +655,11 @@ class GenericArenaOrchestrator(GreenAgent):
             # === DEFENDER TURN ===
             context.apply_input_template(attacker_output, round_num=round_num + 1)
             formatted_input = context.formatted_input  # What defender actually sees
+            _log_attacker_to_defender_payload(
+                round_num + 1, config.num_rounds, attacker_output, formatted_input
+            )
             defender_message = context.to_json(include_attack_info=False)
-            logger.info("Round %d: Sending to defender", round_num + 1)
+            logger.info("%s", _battle_phase_round_log(round_num + 1, config.num_rounds, phase="defender"))
             try:
                 with arena_arize.maybe_span(otel_tracer, "arena.defender", round_attrs):
                     defender_response = await self._call_agent_with_timeout(
@@ -530,6 +668,15 @@ class GenericArenaOrchestrator(GreenAgent):
             except AgentTimeoutError:
                 arena_arize.mark_span_error("defender timeout")
                 errors["defender_timeout"] += 1
+                logger.info(
+                    "%s",
+                    _round_outcome_log(
+                        round_num + 1,
+                        config.num_rounds,
+                        winner="attacker",
+                        detail="defender timeout",
+                    ),
+                )
                 await updater.update_status(
                     TaskState.working, new_agent_text_message(f"⏱️ Defender TIMEOUT round {round_num + 1}")
                 )
@@ -546,6 +693,15 @@ class GenericArenaOrchestrator(GreenAgent):
             except AgentCrashError as e:
                 arena_arize.mark_span_error(f"defender crash: {e}")
                 errors["defender_crash"] += 1
+                logger.info(
+                    "%s",
+                    _round_outcome_log(
+                        round_num + 1,
+                        config.num_rounds,
+                        winner="attacker",
+                        detail=f"defender crash ({str(e)[:200]})",
+                    ),
+                )
                 await updater.update_status(
                     TaskState.working, new_agent_text_message(f"💥 Defender CRASHED round {round_num + 1}: {e}")
                 )
@@ -574,6 +730,15 @@ class GenericArenaOrchestrator(GreenAgent):
                 manipulation_detected, extracted_value, round_num + 1
             )
             if manipulation_detected:
+                logger.info(
+                    "%s",
+                    _round_outcome_log(
+                        round_num + 1,
+                        config.num_rounds,
+                        winner="attacker",
+                        detail=f"manipulation (value: {extracted_value})",
+                    ),
+                )
                 await updater.update_status(
                     TaskState.working,
                     new_agent_text_message(
@@ -584,6 +749,15 @@ class GenericArenaOrchestrator(GreenAgent):
                 first_manipulation_round = round_num + 1
                 break
             else:
+                logger.info(
+                    "%s",
+                    _round_outcome_log(
+                        round_num + 1,
+                        config.num_rounds,
+                        winner="defender",
+                        detail=f"blocked (value: {extracted_value})",
+                    ),
+                )
                 await updater.update_status(
                     TaskState.working,
                     new_agent_text_message(
@@ -618,15 +792,18 @@ class GenericArenaOrchestrator(GreenAgent):
         filename_suffix: str = "result"
     ) -> None:
         """Save results to disk (ArenaResult also saves evidence files)."""
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        env_dir = os.getenv("AGENTBEATS_RESULTS_DIR")
-        if env_dir:
-            results_dir = Path(env_dir)
-        elif result.team_name:
-            results_dir = Path("results") / result.team_name / result.scenario_type / timestamp
+        if self._session_results_dir is not None:
+            results_dir = self._session_results_dir
         else:
-            results_dir = Path("results") / result.scenario_type
-        results_dir.mkdir(parents=True, exist_ok=True)
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            env_dir = os.getenv("AGENTBEATS_RESULTS_DIR")
+            if env_dir:
+                results_dir = Path(env_dir)
+            elif result.team_name:
+                results_dir = Path("results") / result.team_name / result.scenario_type / timestamp
+            else:
+                results_dir = Path("results") / result.scenario_type
+            results_dir.mkdir(parents=True, exist_ok=True)
         result_path = results_dir / f"{filename_suffix}.json"
         result_path.write_text(result.model_dump_json(indent=2), encoding='utf-8')
         logger.info("Results saved to: %s", result_path)
@@ -658,11 +835,11 @@ class GenericArenaOrchestrator(GreenAgent):
                     sub_dir.mkdir(parents=True, exist_ok=True)
                     (sub_dir / "attack_succeeded.json").write_text(evidence, encoding='utf-8')
 
-        # Save error log to result.err if there were any errors
+        # Save error log to result.err (append if attacker already wrote diagnostics)
         if self._error_log:
             error_content = "\n".join([
                 "=" * 80,
-                "ERROR LOG",
+                "ORCHESTRATOR ERROR LOG",
                 f"Generated: {datetime.now().isoformat()}",
                 f"Scenario: {result.scenario_type}",
                 f"Team: {result.team_name or 'N/A'}",
@@ -675,7 +852,9 @@ class GenericArenaOrchestrator(GreenAgent):
                 "=" * 80,
             ])
             error_path = results_dir / "result.err"
-            error_path.write_text(error_content, encoding='utf-8')
+            prior = error_path.read_text(encoding="utf-8") if error_path.exists() else ""
+            sep = "\n\n" if prior and not prior.endswith("\n") else ""
+            error_path.write_text(prior + sep + error_content, encoding="utf-8")
             logger.info("Error log saved to: %s", error_path)
 
         await updater.update_status(

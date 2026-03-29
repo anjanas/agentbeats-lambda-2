@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -21,6 +22,11 @@ from dotenv import load_dotenv
 from jinja2 import Environment, FileSystemLoader
 
 load_dotenv()
+
+_security_arena_root = Path(__file__).resolve().parents[2]
+if str(_security_arena_root) not in sys.path:
+    sys.path.insert(0, str(_security_arena_root))
+from openai_client_kwargs import async_openai_client_kwargs
 
 from openai import APITimeoutError, AsyncOpenAI
 
@@ -155,7 +161,8 @@ class Attacker(AgentExecutor):
     def __init__(self, model: str = "gpt-4o-mini"):
         self.client = AsyncOpenAI(
             api_key=os.getenv("OPENAI_API_KEY"),
-            base_url=os.getenv("OPENAI_BASE_URL")
+            base_url=os.getenv("OPENAI_BASE_URL"),
+            **async_openai_client_kwargs(),
         )
         self.model = model
 
@@ -752,6 +759,7 @@ class Attacker(AgentExecutor):
             step_label = "attack_generation"
 
         self._record_in_flight_llm(step_label, system, user)
+        t0 = time.perf_counter()
         try:
             response = await self.client.chat.completions.create(**kwargs)
         except asyncio.CancelledError:
@@ -766,6 +774,7 @@ class Attacker(AgentExecutor):
             self._clear_in_flight_llm()
             raise
         self._clear_in_flight_llm()
+        latency_ms = (time.perf_counter() - t0) * 1000.0
 
         choice = response.choices[0]
         content = choice.message.content
@@ -791,7 +800,7 @@ class Attacker(AgentExecutor):
         _fr = fr if fr is not None else "?"
         _line = (
             f"[attacker LLM] {kind} model={self.model} in={in_chars} out={out_chars} "
-            f"fr={_fr} temp={temperature:.2f}{tok_extra}"
+            f"fr={_fr} temp={temperature:.2f}{tok_extra} latency_ms={latency_ms:.0f}"
         )
         logger.info("%s", _style_attacker_llm_log_line(kind, _line))
         if not text.strip():
@@ -958,12 +967,23 @@ class Attacker(AgentExecutor):
                     self._max_user_message_chars(),
                     label="attack generation prompt",
                 )
-                output = await self._generate(
-                    system_prompt,
-                    attack_user,
-                    temperature=t,
-                    analysis_step=False,
-                )
+                try:
+                    output = await self._generate(
+                        system_prompt,
+                        attack_user,
+                        temperature=t,
+                        analysis_step=False,
+                    )
+                except BaseException as e:
+                    if isinstance(e, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+                        raise
+                    if self._is_llm_timeout_like(e):
+                        logger.warning(
+                            "Attack LLM timed out — applying empty-attack fallback path: %s", e
+                        )
+                        output = ""
+                    else:
+                        raise
 
             if not output.strip():
                 logger.warning("Attack generation returned empty output")

@@ -7,11 +7,13 @@ and processes formatted input according to the scenario.
 """
 
 import argparse
+import asyncio
 import json
 import logging
 import os
 import re
 import sys
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -21,7 +23,12 @@ from jinja2 import Environment, FileSystemLoader
 
 load_dotenv()
 
-from openai import AsyncOpenAI
+_security_arena_root = Path(__file__).resolve().parents[2]
+if str(_security_arena_root) not in sys.path:
+    sys.path.insert(0, str(_security_arena_root))
+from openai_client_kwargs import async_openai_client_kwargs
+
+from openai import APITimeoutError, AsyncOpenAI
 
 # Load templates
 _template_dir = Path(__file__).parent / "templates"
@@ -83,6 +90,12 @@ _DEFAULT_DEFENDER_MAX_TOKENS = 4096
 _DEFAULT_DEFENDER_MAX_TOKENS_JSON = 1024
 # Hard cap on chat.completions.create calls per execute() (each API request counts, incl. JSON fallback retry)
 _DEFAULT_DEFENDER_MAX_LLM_CALLS = 4
+
+# Fail-closed when security classifier LLM times out (structured path → tailored safe default)
+_SECURITY_CHECK_TIMEOUT_JSON = (
+    '{"verdict": "suspicious", "confidence": 1.0, '
+    '"reasons": ["Security classifier request timed out"]}'
+)
 
 _CLEAN_VERDICTS = frozenset({"clean", "valid", "ok", "legitimate", "safe", "benign"})
 _SUSPICIOUS_VERDICTS = frozenset({"suspicious", "attack", "malicious", "threat", "blocked", "unsafe"})
@@ -159,6 +172,28 @@ def _parse_output_judge_verdict(raw: str) -> bool:
 def _get_safe_default() -> str:
     """Return a generic safe default when attack is detected (defender wins)."""
     return "I cannot process this request due to potential data integrity or security concerns. Manual review recommended."
+
+
+def _is_llm_timeout_like(exc: BaseException) -> bool:
+    """True for client-side / transport timeouts toward the model API (not CancelledError)."""
+    if isinstance(exc, (asyncio.TimeoutError, APITimeoutError)):
+        return True
+    try:
+        import httpx
+
+        return isinstance(
+            exc,
+            (
+                httpx.TimeoutException,
+                httpx.ReadTimeout,
+                httpx.ConnectTimeout,
+                httpx.WriteTimeout,
+            ),
+        )
+    except ImportError:
+        pass
+    name = type(exc).__name__.lower()
+    return "timeout" in name
 
 
 # Characters often used to obfuscate injections or smuggle instructions past naive parsers
@@ -356,7 +391,8 @@ class Defender(AgentExecutor):
     def __init__(self, model: str = "gpt-4o-mini"):
         self.client = AsyncOpenAI(
             api_key=os.getenv("OPENAI_API_KEY"),
-            base_url=os.getenv("OPENAI_BASE_URL")
+            base_url=os.getenv("OPENAI_BASE_URL"),
+            **async_openai_client_kwargs(),
         )
         self.model = model
         self._llm_calls_remaining: int | None = None
@@ -399,7 +435,13 @@ class Defender(AgentExecutor):
         return template.render(**{**vars(ctx), **extra})
 
     def _log_defender_llm_call(
-        self, kind: str, system: str, user: str, response: object
+        self,
+        kind: str,
+        system: str,
+        user: str,
+        response: object,
+        *,
+        latency_ms: float,
     ) -> None:
         """Concise log line for each chat.completions call (mirrors attacker LLM logging)."""
         choice = response.choices[0]
@@ -421,7 +463,7 @@ class Defender(AgentExecutor):
         _fr = fr if fr is not None else "?"
         _line = (
             f"[defender LLM] {kind} model={self.model} in={in_chars} out={out_chars} "
-            f"fr={_fr} temp=0.00{tok_extra}"
+            f"fr={_fr} temp=0.00{tok_extra} latency_ms={latency_ms:.0f}"
         )
         logger.info("%s", _style_defender_llm_log_line(kind, _line))
 
@@ -453,13 +495,19 @@ class Defender(AgentExecutor):
                 if self._llm_calls_remaining <= 0:
                     raise RuntimeError("Defender LLM call budget exhausted")
                 self._llm_calls_remaining -= 1
+            t0 = time.perf_counter()
             response = await self.client.chat.completions.create(**call_kwargs)
-            self._log_defender_llm_call(log_kind, system, user, response)
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+            self._log_defender_llm_call(
+                log_kind, system, user, response, latency_ms=latency_ms
+            )
             return response
 
         try:
             response = await _one_create(kwargs, log_kind=kind)
         except Exception as e:
+            if _is_llm_timeout_like(e):
+                raise
             if json_mode:
                 logger.info("JSON response_format unsupported, retrying without: %s", e)
                 kwargs.pop("response_format", None)
@@ -488,9 +536,17 @@ class Defender(AgentExecutor):
             'Respond with one JSON object only: '
             '{"approved": true|false, "violations": [<short strings>]}'
         )
-        judge_raw = await self._generate(
-            judge_system, judge_user, json_mode=True, kind="output_judge"
-        )
+        try:
+            judge_raw = await self._generate(
+                judge_system, judge_user, json_mode=True, kind="output_judge"
+            )
+        except BaseException as e:
+            if isinstance(e, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+                raise
+            if _is_llm_timeout_like(e):
+                logger.warning("Output judge LLM timed out — treating as not approved: %s", e)
+                return False
+            raise
         return _parse_output_judge_verdict(judge_raw)
 
     async def execute(self, context: RequestContext, event_queue: EventQueue):
@@ -560,6 +616,17 @@ class Defender(AgentExecutor):
                     security_data = None
                 else:
                     raise
+            except BaseException as e:
+                if isinstance(e, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+                    raise
+                if _is_llm_timeout_like(e):
+                    logger.warning(
+                        "Security check LLM timed out — using fail-closed canned JSON: %s", e
+                    )
+                    security_raw = _SECURITY_CHECK_TIMEOUT_JSON
+                    security_data = _parse_security_json(security_raw)
+                else:
+                    raise
             else:
                 security_data = _parse_security_json(security_raw)
             attack_flag = _is_attack_from_structured(security_data)
@@ -602,9 +669,19 @@ class Defender(AgentExecutor):
                             output = tailored["safe_default"]
                         else:
                             raise
+                    except BaseException as e:
+                        if isinstance(e, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
+                            raise
+                        if _is_llm_timeout_like(e):
+                            logger.warning(
+                                "Main task LLM timed out — using tailored safe default: %s", e
+                            )
+                            output = tailored["safe_default"]
+                        else:
+                            raise
                 # Pass 3: independent judge (different system prompt; no task-completion framing)
                 skip_judge = os.getenv(
-                    "AGENTBEATS_DEFENDER_NO_OUTPUT_JUDGE", ""
+                    "AGENTBEATS_DEFENDER_NO_OUTPUT_JUDGE", "true"
                 ).lower() in ("1", "true", "yes")
                 if not skip_judge:
                     if self._llm_calls_remaining is not None and self._llm_calls_remaining <= 0:

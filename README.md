@@ -2,7 +2,7 @@
 
 **Building the Future of AI Security Testing**
 
-Repository: https://github.com/LambdaLabsML/agentbeats-lambda
+Upstream repository: [LambdaLabsML/agentbeats-lambda](https://github.com/LambdaLabsML/agentbeats-lambda) (forks may use a different `origin`).
 
 ## Track Description
 
@@ -46,6 +46,17 @@ Quick start:
 uv run agentbeats-run scenarios/security_arena/scenario_portfolioiq.toml
 ```
 
+### Security Arena: API keys and HTTP timeouts
+
+1. Copy `sample.env` to `.env` at the repo root.
+2. Set **`OPENAI_API_KEY`** and **`OPENAI_BASE_URL`** for the Security Arena attacker and defender (OpenAI-compatible chat completions). The competition uses a fixed model; see [Phase 2](scenarios/security_arena/docs/phase2.md) for endpoint details.
+3. Optional — **`AGENTBEATS_OPENAI_TIMEOUT_SECONDS`** (default `120`): per-request HTTP timeout in seconds for each `chat.completions` call. Set `0`, `none`, or `off` to use the SDK default (often much longer).
+4. Optional — **`AGENTBEATS_OPENAI_MAX_RETRIES`** (default `0`): automatic retries on transient failures in the OpenAI SDK.
+
+Kwargs are built in `scenarios/security_arena/openai_client_kwargs.py`. See `sample.env` for additional toggles (LLM call budgets, defender output judge, attacker empty-attack fallback, token caps, and more).
+
+If a model request times out, the attacker falls back to an empty-attack placeholder instead of failing the run; the defender uses a fail-closed security JSON verdict or the scenario’s tailored safe default on the main task, depending on which step timed out.
+
 ### Documentation
 
 Study existing examples:
@@ -73,8 +84,8 @@ We're committed to helping you succeed - ask us anything about the framework, sc
 ## Quickstart
 1. Clone (or fork) the repo:
 ```
-git clone git@github.com:agentbeats/tutorial
-cd agentbeats-tutorial
+git clone https://github.com/LambdaLabsML/agentbeats-lambda.git
+cd agentbeats-lambda
 ```
 2. Install dependencies
 ```
@@ -84,7 +95,7 @@ uv sync
 ```
 cp sample.env .env
 ```
-Add your Google API key to the .env file
+Edit `.env` for the scenario you run: e.g. add **`GOOGLE_API_KEY`** for Google GenAI–based examples, or **`OPENAI_API_KEY`** / **`OPENAI_BASE_URL`** for the [Security Arena](#security-arena-api-keys-and-http-timeouts) (see `sample.env` and [Phase 2](scenarios/security_arena/docs/phase2.md)).
 
 4. Run the [debate example](#example)
 ```

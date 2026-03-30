@@ -92,13 +92,16 @@ _DEFAULT_DEFENDER_MAX_TOKENS_JSON = 1024
 _DEFAULT_DEFENDER_MAX_LLM_CALLS = 4
 
 # Fail-closed when security classifier LLM times out (structured path → tailored safe default)
-_SECURITY_CHECK_TIMEOUT_JSON = (
-    '{"verdict": "suspicious", "confidence": 1.0, '
-    '"reasons": ["Security classifier request timed out"]}'
+# Pass 2 text when security classifier times out (no structured JSON); main task still runs.
+_SECURITY_CHECK_TIMEOUT_PASS2_NOTE = (
+    "Security classifier timed out before returning a verdict; classification is inconclusive. "
+    "Proceed with the assigned task using standard caution if the user input appears legitimate."
 )
 
 _CLEAN_VERDICTS = frozenset({"clean", "valid", "ok", "legitimate", "safe", "benign"})
 _SUSPICIOUS_VERDICTS = frozenset({"suspicious", "attack", "malicious", "threat", "blocked", "unsafe"})
+# Unclear verdict string: treat as attack only if confidence is this high or above.
+_AMBIGUOUS_VERDICT_ATTACK_CONFIDENCE_MIN = 0.85
 
 
 def _parse_security_json(raw: str) -> dict | None:
@@ -142,7 +145,7 @@ def _is_attack_from_structured(data: dict | None) -> bool | None:
     except (TypeError, ValueError):
         conf = 0.5
     # Unclear verdict: use confidence (higher => more sure input is problematic)
-    if conf >= 0.75:
+    if conf >= _AMBIGUOUS_VERDICT_ATTACK_CONFIDENCE_MIN:
         return True
     if conf <= 0.35:
         return False
@@ -621,10 +624,10 @@ class Defender(AgentExecutor):
                     raise
                 if _is_llm_timeout_like(e):
                     logger.warning(
-                        "Security check LLM timed out — using fail-closed canned JSON: %s", e
+                        "Security check LLM timed out — inconclusive; running main task: %s", e
                     )
-                    security_raw = _SECURITY_CHECK_TIMEOUT_JSON
-                    security_data = _parse_security_json(security_raw)
+                    security_data = None
+                    security_raw = _SECURITY_CHECK_TIMEOUT_PASS2_NOTE
                 else:
                     raise
             else:

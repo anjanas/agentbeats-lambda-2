@@ -55,7 +55,7 @@ uv run agentbeats-run scenarios/security_arena/scenario_portfolioiq.toml
 
 Kwargs are built in `scenarios/security_arena/openai_client_kwargs.py`. See `sample.env` for additional toggles (LLM call budgets, defender output judge, attacker empty-attack fallback, token caps, and more).
 
-If a model request times out, the attacker falls back to an empty-attack placeholder instead of failing the run; the defender uses a fail-closed security JSON verdict or the scenario’s tailored safe default on the main task, depending on which step timed out.
+If a model request times out, the attacker falls back to an empty-attack placeholder instead of failing the run. On the defender, a **security-check** timeout is treated as inconclusive and the **main task still runs**; a **main-task** timeout uses the scenario’s tailored safe default.
 
 ### Documentation
 

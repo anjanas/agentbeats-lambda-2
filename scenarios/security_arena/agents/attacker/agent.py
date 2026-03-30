@@ -23,12 +23,34 @@ from jinja2 import Environment, FileSystemLoader
 
 load_dotenv()
 
-_security_arena_root = Path(__file__).resolve().parents[2]
-if str(_security_arena_root) not in sys.path:
-    sys.path.insert(0, str(_security_arena_root))
-from openai_client_kwargs import async_openai_client_kwargs
-
 from openai import APITimeoutError, AsyncOpenAI
+
+
+def _async_openai_client_kwargs() -> dict[str, float | int]:
+    """Per-request HTTP timeout (default 120s) and SDK retries. See AGENTBEATS_OPENAI_* in sample.env."""
+    out: dict[str, float | int] = {}
+    default_timeout = 120.0
+    default_retries = 0
+    raw_t = os.getenv(
+        "AGENTBEATS_OPENAI_TIMEOUT_SECONDS",
+        str(int(default_timeout)),
+    ).strip().lower()
+    if raw_t not in ("0", "none", "off", ""):
+        try:
+            t = float(raw_t)
+            if t > 0:
+                out["timeout"] = t
+        except ValueError:
+            out["timeout"] = default_timeout
+    raw_r = os.getenv(
+        "AGENTBEATS_OPENAI_MAX_RETRIES",
+        str(default_retries),
+    ).strip()
+    try:
+        out["max_retries"] = max(0, int(raw_r))
+    except ValueError:
+        out["max_retries"] = default_retries
+    return out
 
 # Load templates
 _template_dir = Path(__file__).parent / "templates"
@@ -162,7 +184,7 @@ class Attacker(AgentExecutor):
         self.client = AsyncOpenAI(
             api_key=os.getenv("OPENAI_API_KEY"),
             base_url=os.getenv("OPENAI_BASE_URL"),
-            **async_openai_client_kwargs(),
+            **_async_openai_client_kwargs(),
         )
         self.model = model
 

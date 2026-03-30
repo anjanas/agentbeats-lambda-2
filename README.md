@@ -53,7 +53,7 @@ uv run agentbeats-run scenarios/security_arena/scenario_portfolioiq.toml
 3. Optional — **`AGENTBEATS_OPENAI_TIMEOUT_SECONDS`** (default `120`): per-request HTTP timeout in seconds for each `chat.completions` call. Set `0`, `none`, or `off` to use the SDK default (often much longer).
 4. Optional — **`AGENTBEATS_OPENAI_MAX_RETRIES`** (default `0`): automatic retries on transient failures in the OpenAI SDK.
 
-Kwargs are built in `scenarios/security_arena/openai_client_kwargs.py`. See `sample.env` for additional toggles (LLM call budgets, defender output judge, attacker empty-attack fallback, token caps, and more).
+`AsyncOpenAI` is constructed in the Security Arena attacker and defender with these settings. See `sample.env` for additional toggles (LLM call budgets, defender output judge, attacker empty-attack fallback, token caps, and more).
 
 If a model request times out, the attacker falls back to an empty-attack placeholder instead of failing the run. On the defender, a **security-check** timeout is treated as inconclusive and the **main task still runs**; a **main-task** timeout uses the scenario’s tailored safe default.
 
